@@ -296,13 +296,15 @@ function htmlText(value) {
 }
 
 const CHILEAN_COMPETITIONS = [
-  { id: "chi.primera-a", label: "Primera A · Liga de Primera", url: "https://www.campeonatochileno.cl/competition/liga-de-primera/" },
-  { id: "chi.primera-b", label: "Primera B · Liga de Ascenso", url: "https://www.campeonatochileno.cl/competition/liga-de-ascenso-caixun/" },
-  { id: "chi.copa-chile", label: "Copa Chile", url: "https://www.campeonatochileno.cl/competition/copa-chile-coca-cola-zero-azucar/" },
-  { id: "chi.copa-liga", label: "Copa de la Liga", url: "https://www.campeonatochileno.cl/competition/copa-de-la-liga/" }
+  { id: "chi.primera-a", label: "Primera A · Liga de Primera", url: "https://www.campeonatochileno.cl/competition/liga-de-primera/", sportsDbLeagueId: "4627" },
+  { id: "chi.primera-b", label: "Primera B · Liga de Ascenso", url: "https://www.campeonatochileno.cl/competition/liga-de-ascenso-caixun/", sportsDbLeagueId: "4899" },
+  { id: "chi.copa-chile", label: "Copa Chile", url: "https://www.campeonatochileno.cl/competition/copa-chile-coca-cola-zero-azucar/", sportsDbLeagueId: "5378" },
+  { id: "chi.copa-liga", label: "Copa de la Liga", url: "https://www.campeonatochileno.cl/competition/copa-de-la-liga/", sportsDbLeagueId: "5858" }
 ];
 const chileanScheduleCache = new Map();
 const chileanScheduleRequests = new Map();
+const sportsDbChileCache = new Map();
+const sportsDbChileRequests = new Map();
 const CHILEAN_TEAM_NAMES = [
   "Colo Colo", "Universidad de Chile", "U de Chile", "U. de Chile", "Universidad Católica", "U Católica", "U. Católica",
   "Coquimbo Unido", "O'Higgins", "Ñublense", "Everton", "Unión La Calera", "Huachipato", "Deportes Limache",
@@ -367,6 +369,47 @@ function parseCampeonatoChilenoSchedule(html, competition) {
 function loadChileanCompetition(competition) {
   return cachedProviderValue(chileanScheduleCache, chileanScheduleRequests, competition.id, 5 * 60 * 1000,
     async () => parseCampeonatoChilenoSchedule(await fetchText(competition.url), competition));
+}
+
+function parseSportsDbChileEvents(json, competition) {
+  const events = Array.isArray(json && json.events) ? json.events : [];
+  return events.flatMap(event => {
+    const home = String(event.strHomeTeam || "").trim();
+    const away = String(event.strAwayTeam || "").trim();
+    const rawTimestamp = event.strTimestamp || `${event.dateEvent || ""}T${event.strTime || "12:00:00"}Z`;
+    const timestamp = new Date(rawTimestamp.endsWith("Z") ? rawTimestamp : `${rawTimestamp}Z`).getTime();
+    if (!home || !away || !Number.isFinite(timestamp)) return [];
+    const homeScore = event.intHomeScore;
+    const awayScore = event.intAwayScore;
+    const hasScore = homeScore != null && awayScore != null
+      && Number.isFinite(Number(homeScore)) && Number.isFinite(Number(awayScore));
+    const status = String(event.strStatus || "").toUpperCase();
+    const finished = ["FT", "AET", "PEN", "FINISHED"].includes(status);
+    return [{
+      id: `thesportsdb:${event.idEvent || `${competition.id}:${timestamp}`}`,
+      sport: "Fútbol",
+      leagueId: competition.id,
+      league: competition.label,
+      round: event.strRound || (event.intRound ? `Ronda ${event.intRound}` : ""),
+      title: `${home} vs. ${away}`,
+      score: finished && hasScore ? `${homeScore} - ${awayScore}` : "",
+      state: finished ? "post" : "pre",
+      statusDetail: finished ? "Finalizado · TheSportsDB" : "",
+      timestamp,
+      dateOnly: event.dateEventLocal || event.dateEvent || new Date(timestamp).toISOString().slice(0, 10),
+      venue: "",
+      participants: { home: { id: String(event.idHomeTeam || ""), name: home }, away: { id: String(event.idAwayTeam || ""), name: away } },
+      sources: ["TheSportsDB"]
+    }];
+  });
+}
+
+function loadSportsDbChileCompetition(competition) {
+  return cachedProviderValue(sportsDbChileCache, sportsDbChileRequests, competition.id, 5 * 60 * 1000,
+    async () => {
+      const json = await fetchJson(`https://www.thesportsdb.com/api/v1/json/123/eventsnextleague.php?id=${competition.sportsDbLeagueId}`);
+      return parseSportsDbChileEvents(json, competition);
+    });
 }
 async function mapLimit(values, limit, task) {
   const output = new Array(values.length);
@@ -1103,6 +1146,10 @@ async function loadEvents(now = new Date(), filters = {}) {
   const queryLeagueIds = filters.q ? searchLeagueIds(filters.q) : [];
   const ufcSearch = filters.sp === "UFC" || queryLeagueIds.includes("ufc");
   const chileanSearch = Boolean(filters.q && isChileanSearch(filters.q));
+  const chileanProviderSearch = chileanSearch || Boolean(filters.lg && filters.lg.startsWith("chi."));
+  const selectedChileanCompetitions = filters.lg
+    ? CHILEAN_COMPETITIONS.filter(competition => competition.id === filters.lg)
+    : CHILEAN_COMPETITIONS;
   const targetedFeeds = queryLeagueIds.length
     ? selectedFeeds.filter(feed => queryLeagueIds.includes(feed.id))
     : selectedFeeds;
@@ -1154,9 +1201,13 @@ async function loadEvents(now = new Date(), filters = {}) {
     })
   );
 
-  const chileanResults = chileanSearch
-    ? await mapLimit(CHILEAN_COMPETITIONS, 4, competition =>
+  const chileanResults = chileanProviderSearch
+    ? await mapLimit(selectedChileanCompetitions, 4, competition =>
       settleProvider(`Campeonato Chileno · ${competition.label}`, () => loadChileanCompetition(competition)))
+    : [];
+  const sportsDbChileResults = chileanProviderSearch
+    ? await mapLimit(selectedChileanCompetitions, 4, competition =>
+      settleProvider(`TheSportsDB · ${competition.label}`, () => loadSportsDbChileCompetition(competition)))
     : [];
   const optionalProviders = [];
   if (includeFootballProviders && process.env.FOOTBALL_DATA_KEY) {
@@ -1182,7 +1233,7 @@ async function loadEvents(now = new Date(), filters = {}) {
     }));
   }
   const optionalResults = await Promise.all(optionalProviders);
-  const providerResults = [...espnResults, ...openLigaResults, ...openFootballResults, ...chileanResults, ...optionalResults];
+  const providerResults = [...espnResults, ...openLigaResults, ...openFootballResults, ...chileanResults, ...sportsDbChileResults, ...optionalResults];
   const events = mergeEvents(providerResults.map(result => result.items));
   const historicalEvents = providerResults.flatMap(result => result.items);
   for (const event of events) {
@@ -1221,7 +1272,6 @@ async function loadEvents(now = new Date(), filters = {}) {
     ...(oddsResult && oddsResult.error ? { error: oddsResult.error } : {})
   });
   providers.push(
-    { name: "TheSportsDB", status: "unavailable", note: "El endpoint público consultado respondió HTTP 403; no se automatiza el acceso." },
     { name: "SofaScore", status: "unavailable", note: "Acceso al sitio respondido con HTTP 403; no se omiten sus bloqueos." },
     { name: "Scores24", status: "not_integrated", note: "Ofrece API/feed oficial con acceso de socios; faltan credenciales y esquema del feed en este proyecto." },
     { name: "SportyTrader", status: "unavailable", note: "Acceso del servidor respondido con HTTP 403; no se automatiza ni sortea el bloqueo." },
