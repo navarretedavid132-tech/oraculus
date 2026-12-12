@@ -1238,7 +1238,12 @@ async function loadEvents(now = new Date(), filters = {}) {
   const historicalEvents = providerResults.flatMap(result => result.items);
   for (const event of events) {
     if (event.sport !== "Fútbol" || (event.quickForecast && event.quickForecast.picks && event.quickForecast.picks.length)) continue;
-    const historicalForecast = buildHistoricalEventForecast(event, historicalEvents);
+    const isChileanSportsDbEvent = String(event.leagueId || "").startsWith("chi.")
+      && event.sources.includes("TheSportsDB");
+    const comparableHistory = isChileanSportsDbEvent
+      ? historicalEvents.filter(game => game.sources.includes("TheSportsDB"))
+      : historicalEvents;
+    const historicalForecast = buildHistoricalEventForecast(event, comparableHistory);
     if (historicalForecast) event.quickForecast = historicalForecast;
   }
   const oddsResult = optionalResults.find(result => result.name === "The Odds API");
