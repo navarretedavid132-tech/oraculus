@@ -126,7 +126,7 @@ h2{font-size:17px;margin:32px 0 12px;color:var(--cy)}
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
-const MIN_FORECAST_PERCENT = 80;
+const MIN_FORECAST_PERCENT = 70;
 const aboveForecastThreshold = picks => (Array.isArray(picks) ? picks : [])
   .filter(pick => Number(pick.probability) > MIN_FORECAST_PERCENT);
 
@@ -318,7 +318,7 @@ function renderTotalLines(markets, name) {
   return (markets || []).map(market => {
     const formatSide = side => side && Number(side.probability) > MIN_FORECAST_PERCENT
       ? `${esc(side.probability)}% (${esc(side.hits)}/${esc(side.sampleSize)})`
-      : "Oculto: no supera 80%";
+      : `Oculto: no supera ${MIN_FORECAST_PERCENT}%`;
     return `<p>${esc(name)} ${esc(market.line)} · Más: ${formatSide(market.over)} · Menos: ${formatSide(market.under)}</p>`;
   }).join("");
 }
