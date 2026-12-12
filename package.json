@@ -2,10 +2,11 @@
   "name": "oraculus-web",
   "version": "1.0.0",
   "description": "Eventos y pronósticos en UFC, Fútbol, Tenis y NBA",
-  "main": "server.js",
+  "main": "electron-main.js",
   "scripts": {
     "start": "node server.js",
     "desktop": "electron .",
+    "dist": "electron-builder --win nsis",
     "test": "node --test"
   },
   "allowScripts": {
@@ -19,6 +20,30 @@
     "express": "^5.3.0"
   },
   "devDependencies": {
-    "electron": "^35.7.5"
+    "electron": "^35.7.5",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.oraculus.desktop",
+    "productName": "ORACULUS",
+    "asar": true,
+    "files": [
+      "electron-main.js",
+      "server.js",
+      "learning-store.js",
+      "sports-service.js",
+      "public/**/*",
+      "package.json",
+      "node_modules/**/*"
+    ],
+    "directories": { "output": "dist" },
+    "win": { "icon": "icon.png", "target": ["nsis"] },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "ORACULUS"
+    }
   }
 }

@@ -1,1 +1,5 @@
 node_modules/
+data/
+.build-cache/
+.build-output/
+dist/

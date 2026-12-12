@@ -47,6 +47,16 @@ const OPENLIGA_LEAGUES = [
   { id: "ffb1", leagueId: "opendb:ffb1", label: "Frauen-Bundesliga (Alemania)" }
 ];
 
+const OPENFOOTBALL_LEAGUES = [
+  { leagueId: "eng.1", code: "en.1", timeZone: "Europe/London" },
+  { leagueId: "eng.2", code: "en.2", timeZone: "Europe/London" },
+  { leagueId: "esp.1", code: "es.1", timeZone: "Europe/Madrid" },
+  { leagueId: "esp.2", code: "es.2", timeZone: "Europe/Madrid" },
+  { leagueId: "ita.1", code: "it.1", timeZone: "Europe/Rome" },
+  { leagueId: "ger.1", code: "de.1", timeZone: "Europe/Berlin" },
+  { leagueId: "fra.1", code: "fr.1", timeZone: "Europe/Paris" }
+];
+
 const ODDS_API_LEAGUES = {
   "eng.1": "soccer_epl",
   "esp.1": "soccer_spain_la_liga",
@@ -74,6 +84,8 @@ const CACHE_TTL_MS = 60 * 1000;
 const ANALYSIS_TTL_MS = 5 * 60 * 1000;
 const ODDS_CACHE_TTL_MS = 5 * 60 * 1000;
 const BOXSCORE_CACHE_TTL_MS = 30 * 60 * 1000;
+const GEOCODE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const ENVIRONMENT_CACHE_TTL_MS = 30 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 9000;
 const norm = value => String(value || "").toLowerCase()
   .replace(/[ø]/g, "o")
@@ -105,7 +117,7 @@ const TEAM_NAME_ALIASES = new Map([
   ["feyenoordrotterdam", "feyenoord"],
   ["realbetisbalompie", "realbetis"]
 ]);
-const TEAM_NAME_MARKERS = new Set(["afc", "cfc", "ssc", "rc", "fc", "cf", "sc", "ac", "fk", "sk"]);
+const TEAM_NAME_MARKERS = new Set(["afc", "cfc", "ssc", "rc", "fc", "cf", "sc", "ac", "fk", "sk", "ca", "cd", "cda"]);
 const teamKey = value => {
   const tokens = norm(value).replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter(Boolean);
   const raw = tokens.join("");
@@ -119,10 +131,133 @@ const oddsApiCache = new Map();
 const oddsApiRequests = new Map();
 const boxscoreCache = new Map();
 const boxscoreRequests = new Map();
+const geocodeCache = new Map();
+const geocodeRequests = new Map();
+const environmentCache = new Map();
+const environmentRequests = new Map();
 
 function providerError(error) {
   if (error && error.name === "AbortError") return "Tiempo de espera agotado";
   return error && error.message ? error.message : "Error de consulta";
+}
+
+async function cachedProviderValue(cache, requests, key, ttl, loader) {
+  const cached = cache.get(key);
+  if (cached && Date.now() - cached.at < ttl) return cached.value;
+  if (requests.has(key)) return requests.get(key);
+  const request = loader().then(value => {
+    if (cache.size >= 400) cache.delete(cache.keys().next().value);
+    cache.set(key, { at: Date.now(), value });
+    return value;
+  }).finally(() => requests.delete(key));
+  requests.set(key, request);
+  return request;
+}
+
+async function geocodeMatchLocation(matchContext) {
+  const coordinates = matchContext && matchContext.coordinates;
+  if (coordinates && Number.isFinite(coordinates.latitude) && Number.isFinite(coordinates.longitude)) {
+    return {
+      ...coordinates,
+      name: matchContext.city || matchContext.venue || "Estadio",
+      country: matchContext.country || null
+    };
+  }
+  if (!matchContext || !matchContext.city) return null;
+  const query = [matchContext.city, matchContext.country].filter(Boolean).join(", ");
+  const key = query.toLowerCase();
+  return cachedProviderValue(geocodeCache, geocodeRequests, key, GEOCODE_CACHE_TTL_MS, async () => {
+    const url = new URL("https://geocoding-api.open-meteo.com/v1/search");
+    url.searchParams.set("name", query);
+    url.searchParams.set("count", "5");
+    url.searchParams.set("language", "en");
+    url.searchParams.set("format", "json");
+    const data = await fetchJson(url.toString());
+    const results = Array.isArray(data.results) ? data.results : [];
+    const match = results.find(result => matchContext.country
+      && norm(result.country) === norm(matchContext.country)) || results[0];
+    return match ? {
+      latitude: Number(match.latitude), longitude: Number(match.longitude),
+      name: [match.name, match.admin1].filter(Boolean).join(", "),
+      country: match.country || null
+    } : null;
+  });
+}
+
+function weatherDescription(code) {
+  const descriptions = {
+    0: "Despejado", 1: "Mayormente despejado", 2: "Parcialmente nublado", 3: "Nublado",
+    45: "Niebla", 48: "Niebla con escarcha", 51: "Llovizna ligera", 53: "Llovizna moderada",
+    55: "Llovizna intensa", 56: "Llovizna helada ligera", 57: "Llovizna helada intensa",
+    61: "Lluvia ligera", 63: "Lluvia moderada", 65: "Lluvia intensa", 66: "Lluvia helada ligera",
+    67: "Lluvia helada intensa", 71: "Nieve ligera", 73: "Nieve moderada", 75: "Nieve intensa",
+    77: "Granos de nieve", 80: "Chubascos ligeros", 81: "Chubascos moderados", 82: "Chubascos intensos",
+    85: "Chubascos de nieve ligeros", 86: "Chubascos de nieve intensos", 95: "Tormenta",
+    96: "Tormenta con granizo ligero", 99: "Tormenta con granizo intenso"
+  };
+  return descriptions[code] || `Código meteorológico ${code}`;
+}
+
+async function loadEnvironmentalContext(matchContext, kickoffTimestamp) {
+  const location = await geocodeMatchLocation(matchContext);
+  if (!location || !Number.isFinite(location.latitude) || !Number.isFinite(location.longitude)) {
+    return { location: null, altitude: null, weather: null, source: "Open-Meteo" };
+  }
+  const coordinates = `latitude=${location.latitude}&longitude=${location.longitude}`;
+  const elevationKey = `${location.latitude.toFixed(3)},${location.longitude.toFixed(3)}`;
+  const [elevationResult, weatherResult] = await Promise.allSettled([
+    cachedProviderValue(environmentCache, environmentRequests, `elevation:${elevationKey}`,
+      30 * 24 * 60 * 60 * 1000, async () => {
+        const data = await fetchJson(`https://api.open-meteo.com/v1/elevation?${coordinates}`);
+        return Array.isArray(data.elevation) && Number.isFinite(Number(data.elevation[0]))
+          ? Math.round(Number(data.elevation[0])) : null;
+      }),
+    cachedProviderValue(environmentCache, environmentRequests, `weather:${elevationKey}`,
+      ENVIRONMENT_CACHE_TTL_MS, async () => {
+        const params = new URLSearchParams({
+          latitude: String(location.latitude), longitude: String(location.longitude),
+          hourly: "temperature_2m,precipitation_probability,precipitation,wind_speed_10m,weather_code",
+          forecast_days: "16", timeformat: "unixtime", timezone: "UTC"
+        });
+        return fetchJson(`https://api.open-meteo.com/v1/forecast?${params}`);
+      })
+  ]);
+  let weather = null;
+  if (weatherResult.status === "fulfilled" && weatherResult.value && Number.isFinite(kickoffTimestamp)) {
+    const hourly = weatherResult.value.hourly || {};
+    const times = Array.isArray(hourly.time) ? hourly.time : [];
+    let closest = -1;
+    let distance = Infinity;
+    times.forEach((time, index) => {
+      const delta = Math.abs(Number(time) * 1000 - kickoffTimestamp);
+      if (delta < distance) { distance = delta; closest = index; }
+    });
+    if (closest >= 0 && distance <= 90 * 60 * 1000) {
+      const read = key => Array.isArray(hourly[key]) && hourly[key][closest] != null
+        && Number.isFinite(Number(hourly[key][closest]))
+        ? Number(hourly[key][closest]) : null;
+      const code = read("weather_code");
+      weather = {
+        at: new Date(Number(times[closest]) * 1000).toISOString(),
+        temperatureC: read("temperature_2m"),
+        precipitationProbability: read("precipitation_probability"),
+        precipitationMm: read("precipitation"),
+        windKmh: read("wind_speed_10m"),
+        code,
+        description: code == null ? null : weatherDescription(code),
+        source: "Open-Meteo",
+        location: [location.name, location.country].filter(Boolean).join(", ")
+      };
+    }
+  }
+  return {
+    location: { name: location.name, country: location.country, latitude: location.latitude, longitude: location.longitude },
+    altitude: elevationResult.status === "fulfilled" ? elevationResult.value : null,
+    weather,
+    source: "Open-Meteo",
+    warning: [elevationResult, weatherResult].some(result => result.status === "rejected")
+      ? "Open-Meteo no entregó todos los datos ambientales." : null
+  };
 }
 
 async function fetchJson(url, headers = {}) {
@@ -137,6 +272,102 @@ async function fetchJson(url, headers = {}) {
   }
 }
 
+async function fetchText(url) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return await response.text();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function htmlText(value) {
+  return String(value || "").replace(/<[^>]*>/g, " ")
+    .replace(/&#8211;|&#8212;/g, "-")
+    .replace(/&#8217;|&#39;|&apos;/g, "'")
+    .replace(/&#038;|&amp;/g, "&")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&quot;/g, '"')
+    .replace(/&#(\d+);/g, (_match, code) => String.fromCodePoint(Number(code)))
+    .replace(/\s+/g, " ").trim();
+}
+
+const CHILEAN_COMPETITIONS = [
+  { id: "chi.primera-a", label: "Primera A · Liga de Primera", url: "https://www.campeonatochileno.cl/competition/liga-de-primera/" },
+  { id: "chi.primera-b", label: "Primera B · Liga de Ascenso", url: "https://www.campeonatochileno.cl/competition/liga-de-ascenso-caixun/" },
+  { id: "chi.copa-chile", label: "Copa Chile", url: "https://www.campeonatochileno.cl/competition/copa-chile-coca-cola-zero-azucar/" },
+  { id: "chi.copa-liga", label: "Copa de la Liga", url: "https://www.campeonatochileno.cl/competition/copa-de-la-liga/" }
+];
+const chileanScheduleCache = new Map();
+const chileanScheduleRequests = new Map();
+const CHILEAN_TEAM_NAMES = [
+  "Colo Colo", "Universidad de Chile", "U de Chile", "U. de Chile", "Universidad Católica", "U Católica", "U. Católica",
+  "Coquimbo Unido", "O'Higgins", "Ñublense", "Everton", "Unión La Calera", "Huachipato", "Deportes Limache",
+  "Deportes La Serena", "Deportes Concepción", "Palestino", "Cobresal", "Cobreloa", "San Luis", "Santiago Wanderers",
+  "San Marcos de Arica", "Curicó Unido", "Unión Española", "Deportes Iquique", "Deportes Antofagasta", "Deportes Recoleta",
+  "Deportes Copiapó", "Rangers de Talca", "Magallanes", "Unión San Felipe", "Deportes Temuco", "Deportes Puerto Montt",
+  "Universidad de Concepción", "Santiago Morning"
+].map(teamKey);
+const CHILEAN_COMPETITION_TERMS = new Set([
+  "primeraa", "primerab", "ligadeprimera", "ligadeascenso", "campeonatodeascenso",
+  "copachile", "copadelaliga", "ligadeascenso"
+]);
+
+function isChileanSearch(query) {
+  const compact = norm(query).replace(/[^a-z0-9]+/g, "");
+  const key = teamKey(query);
+  return CHILEAN_TEAM_NAMES.includes(key)
+    || CHILEAN_TEAM_NAMES.some(team => team.length >= 7 && compact.includes(team))
+    || CHILEAN_COMPETITION_TERMS.has(compact);
+}
+
+function parseCampeonatoChilenoSchedule(html, competition) {
+  const chunks = String(html || "").split(/<div class="anwp-fl-game\b/).slice(1);
+  return chunks.flatMap(chunk => {
+    const card = chunk.split(/<div class="anwp-fl-game\b/)[0];
+    const datetime = card.match(/data-fl-game-datetime="([^"]+)"/);
+    const matchId = card.match(/data-anwp-match="(\d+)"/);
+    const gameStatus = card.match(/\bgame-status-(\d+)\b/);
+    const home = card.match(/class="match-slim__team-home-title[^\"]*"[^>]*>([\s\S]*?)<\/div>/);
+    const away = card.match(/class="match-slim__team-away-title[^\"]*"[^>]*>([\s\S]*?)<\/div>/);
+    if (!datetime || !home || !away) return [];
+    const homeName = htmlText(home[1]);
+    const awayName = htmlText(away[1]);
+    const homeScore = card.match(/class="[^\"]*match-slim__scores-home[^\"]*"[^>]*>([\s\S]*?)<\/span>/);
+    const awayScore = card.match(/class="[^\"]*match-slim__scores-away[^\"]*"[^>]*>([\s\S]*?)<\/span>/);
+    const homeGoals = homeScore ? htmlText(homeScore[1]) : "";
+    const awayGoals = awayScore ? htmlText(awayScore[1]) : "";
+    const isFinished = gameStatus && gameStatus[1] === "1"
+      && /^\d+$/.test(homeGoals) && /^\d+$/.test(awayGoals);
+    const timestamp = new Date(datetime[1]).getTime();
+    if (!homeName || !awayName || !Number.isFinite(timestamp)) return [];
+    return [{
+      id: `anwp:${competition.id}:${matchId ? matchId[1] : timestamp}`,
+      sport: "Fútbol",
+      leagueId: competition.id,
+      league: competition.label,
+      round: competition.label,
+      title: `${homeName} vs. ${awayName}`,
+      score: isFinished ? `${homeGoals} - ${awayGoals}` : "",
+      state: isFinished ? "post" : "pre",
+      statusDetail: isFinished ? "Finalizado · Campeonato Chileno / ANFP" : "",
+      timestamp,
+      dateOnly: datetime[1].slice(0, 10),
+      venue: "",
+      participants: { home: { id: "", name: homeName }, away: { id: "", name: awayName } },
+      learningSource: matchId ? { type: "anwp", url: competition.url, matchId: matchId[1] } : null,
+      sources: ["Campeonato Chileno · ANFP"]
+    }];
+  });
+}
+
+function loadChileanCompetition(competition) {
+  return cachedProviderValue(chileanScheduleCache, chileanScheduleRequests, competition.id, 5 * 60 * 1000,
+    async () => parseCampeonatoChilenoSchedule(await fetchText(competition.url), competition));
+}
 async function mapLimit(values, limit, task) {
   const output = new Array(values.length);
   let next = 0;
@@ -174,7 +405,7 @@ function parseScore(score) {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function parseForm(form, recordItems) {
+function parseForm(form, recordItems, sport = "") {
   const letters = String(form || "").toUpperCase().replace(/[^WDL]/g, "");
   const formStats = {
     wins: [...letters].filter(value => value === "W").length,
@@ -189,7 +420,9 @@ function parseForm(form, recordItems) {
     const summary = String(recordItem.summary || "");
     const match = summary.match(/(\d+)\s*[-–]\s*(\d+)(?:\s*[-–]\s*(\d+))?/);
     if (match) {
-      if (match[3] != null) {
+      if (sport === "UFC") {
+        record = { wins: Number(match[1]), draws: Number(match[3] || 0), losses: Number(match[2]) };
+      } else if (match[3] != null) {
         record = recordItem.type === "total" || recordItem.name === "All Splits"
           ? { wins: Number(match[1]), draws: Number(match[2]), losses: Number(match[3]) }
           : record;
@@ -278,8 +511,12 @@ function buildQuickForecast(item) {
     ? market.picks
     : modelPicks;
   const mainPick = picks[0].outcome;
-  const homeDetail = `${homeRate.W}V-${homeRate.D}E-${homeRate.L}P (${homeRate.basis})`;
-  const awayDetail = `${awayRate.W}V-${awayRate.D}E-${awayRate.L}P (${awayRate.basis})`;
+  const homeDetail = item.sport === "UFC"
+    ? `${homeRate.W} victorias-${homeRate.L} derrotas${homeRate.D ? `-${homeRate.D} empates` : ""} (${homeRate.basis})`
+    : `${homeRate.W}V-${homeRate.D}E-${homeRate.L}P (${homeRate.basis})`;
+  const awayDetail = item.sport === "UFC"
+    ? `${awayRate.W} victorias-${awayRate.L} derrotas${awayRate.D ? `-${awayRate.D} empates` : ""} (${awayRate.basis})`
+    : `${awayRate.W}V-${awayRate.D}E-${awayRate.L}P (${awayRate.basis})`;
 
   return {
     available: true,
@@ -373,14 +610,17 @@ function parseEspnEvents(feed, json) {
       const league = (event.league && event.league.name)
         || (json.leagues && json.leagues[0] && json.leagues[0].name)
         || feed.label;
-      const homeParsed = parseForm(home.form, home.records);
-      const awayParsed = parseForm(away.form, away.records);
+      const homeParsed = parseForm(home.form, home.records, feed.sport);
+      const awayParsed = parseForm(away.form, away.records, feed.sport);
       const participants = {
         home: { id: String(home.id || ""), name: homeName, formStats: homeParsed.formStats, record: homeParsed.record },
         away: { id: String(away.id || ""), name: awayName, formStats: awayParsed.formStats, record: awayParsed.record }
       };
       const marketConsensus = parseEspnMarketOdds(competition.odds, participants, feed.sport);
-      const baseItem = { participants, marketConsensus };
+      const baseItem = { sport: feed.sport, participants, marketConsensus };
+      const venueData = competition.venue || event.venue || {};
+      const venueAddress = venueData.address || {};
+      const venueCoordinates = venueData.coordinates || venueData.location || {};
 
       items.push({
         id: `espn:${event.id}:${competition.id || event.id}`,
@@ -399,9 +639,18 @@ function parseEspnEvents(feed, json) {
         state,
         statusDetail: status.shortDetail || status.detail || "",
         timestamp,
+        dateOnly: new Date(timestamp).toISOString().slice(0, 10),
         venue: (competition.venue && (competition.venue.fullName || competition.venue.name))
           || (event.venue && event.venue.fullName)
           || "",
+        venueLocation: {
+          city: venueAddress.city || null,
+          country: venueAddress.country && (venueAddress.country.name || venueAddress.country) || null,
+          coordinates: {
+            latitude: Number(venueCoordinates.latitude ?? venueCoordinates.lat),
+            longitude: Number(venueCoordinates.longitude ?? venueCoordinates.lon ?? venueCoordinates.lng)
+          }
+        },
         participants,
         ...(marketConsensus ? { marketConsensus } : {}),
         quickForecast: buildQuickForecast(baseItem),
@@ -435,12 +684,60 @@ function parseOpenLigaEvents(meta, matches) {
       state: finished ? "post" : "pre",
       statusDetail: finished ? "Finalizado" : "",
       timestamp,
+      dateOnly: new Date(timestamp).toISOString().slice(0, 10),
       venue: (match.location && (match.location.locationStadium || match.location.locationCity)) || "",
       participants: { home: { id: "", name: home }, away: { id: "", name: away } },
       sources: ["OpenLigaDB"]
     });
   }
   return items;
+}
+
+function localKickoffTimestamp(date, time, timeZone) {
+  const [year, month, day] = date.split("-").map(Number);
+  const [hour = 12, minute = 0] = String(time).split(":").map(Number);
+  const nominalUtc = Date.UTC(year, month - 1, day, hour, minute);
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+  }).formatToParts(new Date(nominalUtc));
+  const localValues = Object.fromEntries(parts.map(part => [part.type, Number(part.value)]));
+  const localAsUtc = Date.UTC(localValues.year, localValues.month - 1, localValues.day,
+    localValues.hour, localValues.minute);
+  return nominalUtc - (localAsUtc - nominalUtc);
+}
+
+function parseOpenFootballEvents(meta, json) {
+  const matches = Array.isArray(json && json.matches) ? json.matches : [];
+  return matches.flatMap(match => {
+    const dateMatch = String(match.date || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!dateMatch || !match.team1 || !match.team2) return [];
+    const [, year, month, day] = dateMatch;
+    const timestamp = match.time
+      ? localKickoffTimestamp(dateMatch[0], match.time, meta.timeZone)
+      : Date.UTC(Number(year), Number(month) - 1, Number(day), 23, 59, 59);
+    const fullTime = match.score && match.score.ft;
+    const finished = Array.isArray(fullTime) && fullTime.length >= 2
+      && fullTime[0] != null && fullTime[1] != null
+      && Number.isFinite(Number(fullTime[0])) && Number.isFinite(Number(fullTime[1]));
+    return [{
+      id: `openfootball:${meta.code}:${dateMatch[0]}:${teamKey(match.team1)}:${teamKey(match.team2)}`,
+      sport: "Fútbol",
+      leagueId: meta.leagueId,
+      league: match.competition || meta.leagueId,
+      round: match.round || "",
+      title: `${match.team1} vs. ${match.team2}`,
+      score: finished ? `${fullTime[0]} - ${fullTime[1]}` : "",
+      state: finished ? "post" : "pre",
+      statusDetail: finished ? "Finalizado" : "",
+      timestamp,
+      dateOnly: dateMatch[0],
+      timeUnknown: !match.time,
+      venue: "",
+      participants: { home: { id: "", name: match.team1 }, away: { id: "", name: match.team2 } },
+      sources: ["OpenFootball"]
+    }];
+  });
 }
 
 function parseFootballDataMatches(json) {
@@ -474,6 +771,108 @@ function parseFootballDataMatches(json) {
       sources: ["Football-Data.org"]
     }];
   });
+}
+
+function historicalTeamGames(event, history) {
+  const target = teamKey(event.participants.home.name);
+  const sameChileanFootball = String(event.leagueId || "").startsWith("chi.");
+  return history.flatMap(game => {
+    if (game.sport !== "Fútbol" || game.state !== "post"
+      || (game.leagueId !== event.leagueId
+        && !(sameChileanFootball && String(game.leagueId || "").startsWith("chi.")))
+      || game.timestamp >= event.timestamp) return [];
+    const homeName = game.participants && game.participants.home && game.participants.home.name;
+    const awayName = game.participants && game.participants.away && game.participants.away.name;
+    const homeKey = teamKey(homeName);
+    const awayKey = teamKey(awayName);
+    if (homeKey !== target && awayKey !== target) return [];
+    const score = String(game.score || "").match(/^(\d+)\s*-\s*(\d+)$/);
+    if (!score) return [];
+    const homeGoals = Number(score[1]);
+    const awayGoals = Number(score[2]);
+    const isHome = homeKey === target;
+    const ownGoals = isHome ? homeGoals : awayGoals;
+    const opponentGoals = isHome ? awayGoals : homeGoals;
+    return [{
+      ...game,
+      result: ownGoals > opponentGoals ? "W" : ownGoals < opponentGoals ? "L" : "D",
+      goalsFor: ownGoals,
+      goalsAgainst: opponentGoals,
+      totalGoals: homeGoals + awayGoals,
+      bothScored: homeGoals > 0 && awayGoals > 0,
+      homeScored: homeGoals > 0,
+      awayScored: awayGoals > 0
+    }];
+  }).sort((a, b) => b.timestamp - a.timestamp).slice(0, 5);
+}
+
+function buildHistoricalEventForecast(event, history) {
+  const home = historicalTeamGames(event, history);
+  const awayEvent = { ...event, participants: { ...event.participants, home: event.participants.away } };
+  const away = historicalTeamGames(awayEvent, history);
+  if (home.length < 3 || away.length < 3) return null;
+  const count = games => ({
+    W: games.filter(game => game.result === "W").length,
+    D: games.filter(game => game.result === "D").length,
+    L: games.filter(game => game.result === "L").length
+  });
+  const homeCount = count(home);
+  const awayCount = count(away);
+  const resultCounts = [
+    { outcome: `Gana ${event.participants.home.name}`, hits: (homeCount.W + awayCount.L) / 2 },
+    { outcome: "Empate", hits: (homeCount.D + awayCount.D) / 2 },
+    { outcome: `Gana ${event.participants.away.name}`, hits: (homeCount.L + awayCount.W) / 2 }
+  ];
+  const effectiveResults = resultCounts.reduce((sum, value) => sum + value.hits, 0);
+  const resultProbabilities = resultCounts.map(value => ({
+    ...value,
+    probability: Math.round((value.hits + 1) / (effectiveResults + resultCounts.length) * 100),
+    sampleSize: home.length + away.length
+  }));
+  resultProbabilities[0].probability += 100 - resultProbabilities.reduce((sum, value) => sum + value.probability, 0);
+  const allGames = [...new Map([...home, ...away].map(game => [game.id, game])).values()];
+  const candidates = [];
+  const addRate = (category, selection, values, predicate, minimum = 5) => {
+    if (values.length < minimum) return;
+    const hits = values.filter(predicate).length;
+    candidates.push({ category, selection, probability: Math.round(hits / values.length * 100), hits, sampleSize: values.length });
+  };
+  const bestResult = [...resultProbabilities].sort((a, b) => b.probability - a.probability)[0];
+  candidates.push({ category: "resultado", selection: bestResult.outcome,
+    probability: bestResult.probability, hits: null, sampleSize: bestResult.sampleSize });
+  const resultRate = Object.fromEntries(resultProbabilities.map(value => [value.outcome, value.probability]));
+  const homeWin = resultRate[`Gana ${event.participants.home.name}`];
+  const draw = resultRate.Empate;
+  const awayWin = resultRate[`Gana ${event.participants.away.name}`];
+  [
+    { selection: `${event.participants.home.name} o empate (1X)`, probability: homeWin + draw },
+    { selection: `Empate o ${event.participants.away.name} (X2)`, probability: draw + awayWin },
+    { selection: "Gana alguno (sin empate)", probability: homeWin + awayWin }
+  ].forEach(value => candidates.push({ category: "doble-oportunidad", ...value, hits: null, sampleSize: home.length + away.length }));
+  addRate("goles", "Más de 1.5 goles", allGames, game => game.totalGoals > 1.5);
+  addRate("goles", "Menos de 2.5 goles", allGames, game => game.totalGoals < 2.5);
+  addRate("ambos-marcan", "Ambos equipos marcan: Sí", allGames, game => game.bothScored);
+  addRate("ambos-marcan", "Ambos equipos marcan: No", allGames, game => !game.bothScored);
+  addRate("local-anota", `${event.participants.home.name} anota al menos un gol`, home, game => game.goalsFor > 0, 3);
+  addRate("visita-anota", `${event.participants.away.name} anota al menos un gol`, away, game => game.goalsFor > 0, 3);
+  const picks = [];
+  for (const candidate of candidates.sort((a, b) => b.probability - a.probability || b.sampleSize - a.sampleSize)) {
+    if (picks.some(pick => pick.category === candidate.category)) continue;
+    picks.push({ ...candidate, support: candidate.hits == null
+      ? `${home.length}+${away.length} partidos recientes por equipo`
+      : `${candidate.hits}/${candidate.sampleSize} partidos` });
+    if (picks.length === 4) break;
+  }
+  return {
+    available: picks.length > 0,
+    mainPick: picks[0] && picks[0].selection,
+    picks,
+    modelPicks: picks,
+    market: null,
+    basis: `${event.sources.join(" · ")} · últimos 5 partidos disponibles por equipo en competiciones oficiales chilenas`,
+    detail: "Frecuencias observadas en los marcadores oficiales recientes de ambos equipos. Se combinan competiciones chilenas cuando hace falta completar la muestra; son tendencias descriptivas, no probabilidades calibradas.",
+    confidence: "Muestra histórica descriptiva"
+  };
 }
 
 function median(values) {
@@ -591,12 +990,19 @@ function mergeEvents(lists) {
     const candidates = grouped.get(key) || [];
     const existing = candidates.find(candidate =>
       (!candidate.leagueId || !item.leagueId || candidate.leagueId === item.leagueId)
-      && Math.abs(candidate.timestamp - item.timestamp) <= 2 * 60 * 60 * 1000
+      && (Math.abs(candidate.timestamp - item.timestamp) <= 6 * 60 * 60 * 1000
+        || (candidate.dateOnly && item.dateOnly && candidate.dateOnly === item.dateOnly
+          && (candidate.sources.includes("OpenFootball") || item.sources.includes("OpenFootball"))))
     );
     if (existing) {
       existing.sources = [...new Set([...existing.sources, ...item.sources])];
       if (!existing.espn && item.espn) existing.espn = item.espn;
+      if (!existing.learningSource && item.learningSource) existing.learningSource = item.learningSource;
       if (!existing.venue && item.venue) existing.venue = item.venue;
+      if (item.sources.includes("ESPN") && item.timestamp) {
+        existing.timestamp = item.timestamp;
+        existing.timeUnknown = Boolean(item.timeUnknown);
+      }
       if (item.sources.includes("ESPN") && item.quickForecast) existing.quickForecast = item.quickForecast;
       const incomingHasNewerStatus = item.state === "post" && existing.state !== "post"
         || item.state === "in" && existing.state === "pre";
@@ -655,8 +1061,34 @@ async function loadTheOddsApi(leagueKey, now, daysAhead) {
 }
 
 function requestedRangeDays(range) {
-  const ranges = { "3h": 1, "6h": 1, "12h": 1, "1d": 1, "2d": 2, "3d": 3, "7d": 7, upcoming: 7 };
+  const ranges = { "3h": 1, "6h": 1, "12h": 1, "1d": 1, "2d": 2, "3d": 3, "7d": 7, upcoming: 30 };
   return ranges[range] || 0;
+}
+
+const SEARCH_TEAM_LEAGUES = new Map([
+  ["colocolo", ["chi.1"]], ["universidaddechile", ["chi.1"]], ["udechile", ["chi.1"]],
+  ["realmadrid", ["esp.1", "uefa.champions"]], ["barcelona", ["esp.1", "uefa.champions"]],
+  ["atleticomadrid", ["esp.1", "uefa.champions"]], ["chelsea", ["eng.1", "uefa.champions"]],
+  ["mancity", ["eng.1", "uefa.champions"]], ["manchestercity", ["eng.1", "uefa.champions"]],
+  ["manutd", ["eng.1", "uefa.europa"]], ["manchesterunited", ["eng.1", "uefa.europa"]],
+  ["arsenal", ["eng.1", "uefa.champions"]], ["liverpool", ["eng.1", "uefa.champions"]],
+  ["tottenham", ["eng.1", "uefa.europa"]], ["newcastle", ["eng.1", "uefa.champions"]],
+  ["bayernmunchen", ["ger.1", "uefa.champions"]], ["bayernmunich", ["ger.1", "uefa.champions"]],
+  ["borussiadortmund", ["ger.1", "uefa.champions"]], ["parissaintgermain", ["fra.1", "uefa.champions"]],
+  ["psg", ["fra.1", "uefa.champions"]], ["intermilan", ["ita.1", "uefa.champions"]],
+  ["internazionale", ["ita.1", "uefa.champions"]], ["juventus", ["ita.1"]], ["acmilan", ["ita.1"]],
+  ["napoli", ["ita.1"]], ["riverplate", ["arg.1"]], ["bocajuniors", ["arg.1"]],
+  ["losangeleslakers", ["nba"]], ["goldenstatewarriors", ["nba"]], ["bostonceltics", ["nba"]]
+]);
+
+function searchLeagueIds(query) {
+  if (isChileanSearch(query)) return ["chi.1"];
+  const key = teamKey(query);
+  const known = SEARCH_TEAM_LEAGUES.get(key);
+  if (known) return known;
+  const needle = norm(query).replace(/[^a-z0-9]+/g, "");
+  return ESPN_LEAGUES.filter(feed => norm(`${feed.label} ${feed.id}`).replace(/[^a-z0-9]+/g, "").includes(needle))
+    .map(feed => feed.id);
 }
 
 async function loadEvents(now = new Date(), filters = {}) {
@@ -665,29 +1097,43 @@ async function loadEvents(now = new Date(), filters = {}) {
     : filters.sp
       ? ESPN_LEAGUES.filter(feed => feed.sport === filters.sp)
       : ESPN_LEAGUES;
-  const daysAhead = requestedRangeDays(filters.rg);
-  const canLoadFutureEspn = Boolean(filters.lg) || ["NBA", "UFC", "Tenis"].includes(filters.sp);
-  const dates = [-1, 0];
-  if (canLoadFutureEspn) {
-    for (let day = 1; day <= daysAhead; day++) dates.push(day);
+  const searchRange = filters.rg === "all" || (filters.q && (!filters.rg || filters.rg === "today"))
+    ? "upcoming" : filters.rg;
+  const daysAhead = requestedRangeDays(searchRange);
+  const queryLeagueIds = filters.q ? searchLeagueIds(filters.q) : [];
+  const ufcSearch = filters.sp === "UFC" || queryLeagueIds.includes("ufc");
+  const chileanSearch = Boolean(filters.q && isChileanSearch(filters.q));
+  const targetedFeeds = queryLeagueIds.length
+    ? selectedFeeds.filter(feed => queryLeagueIds.includes(feed.id))
+    : selectedFeeds;
+  const useShortFallback = Boolean(filters.q && !queryLeagueIds.length && selectedFeeds.length > 2);
+  const scoreboardFeeds = filters.q ? targetedFeeds : selectedFeeds;
+  const scoreboardDaysAhead = useShortFallback ? 1
+    : scoreboardFeeds.length <= 2 ? Math.min(daysAhead, 7) : Math.min(daysAhead, 7);
+  const dates = ufcSearch ? [null] : useShortFallback ? [0, 1] : [-1, 0];
+  if (!ufcSearch && !useShortFallback && (daysAhead > 0 || filters.lg || ["NBA", "UFC", "Tenis"].includes(filters.sp))) {
+    for (let day = 1; day <= scoreboardDaysAhead; day++) dates.push(day);
   }
-  const scoreboardRequests = selectedFeeds.flatMap(feed => dates.map(day => {
+  const scoreboardRequests = scoreboardFeeds.flatMap(feed => dates.map(day => {
+    if (day === null) return { feed, date: null };
     const date = new Date(now);
     date.setUTCDate(date.getUTCDate() + day);
     return { feed, date: dateParam(date) };
   }));
-  const espnResults = await mapLimit(scoreboardRequests, 8, ({ feed, date }) =>
+  const espnResults = await mapLimit(scoreboardRequests, useShortFallback ? 24 : 16, ({ feed, date }) =>
     settleProvider(`ESPN · ${feed.label} · ${date}`, async () => {
       const separator = feed.url.includes("?") ? "&" : "?";
-      const json = await fetchJson(`${feed.url}${separator}limit=100&dates=${date}`);
+      const dateFilter = date ? `&dates=${date}` : "";
+      const json = await fetchJson(`${feed.url}${separator}limit=100${dateFilter}`);
       return parseEspnEvents(feed, json);
     })
   );
 
   const includeFootballProviders = !filters.sp || filters.sp === "Fútbol";
   const season = now.getUTCMonth() >= 6 ? now.getUTCFullYear() : now.getUTCFullYear() - 1;
+  const providerLeagueIds = filters.lg ? [filters.lg] : queryLeagueIds;
   const openLigaLeagues = includeFootballProviders
-    ? OPENLIGA_LEAGUES.filter(league => !filters.lg || league.leagueId === filters.lg)
+    ? OPENLIGA_LEAGUES.filter(league => !providerLeagueIds.length || providerLeagueIds.includes(league.leagueId))
     : [];
   const openLigaResults = await mapLimit(openLigaLeagues, 4, league =>
     settleProvider(`OpenLigaDB · ${league.label}`, async () => {
@@ -696,6 +1142,22 @@ async function loadEvents(now = new Date(), filters = {}) {
     })
   );
 
+  const openFootballLeagues = includeFootballProviders
+    ? OPENFOOTBALL_LEAGUES.filter(league => !providerLeagueIds.length || providerLeagueIds.includes(league.leagueId))
+    : [];
+  const seasonStart = now.getUTCMonth() >= 6 ? now.getUTCFullYear() : now.getUTCFullYear() - 1;
+  const footballSeason = `${seasonStart}-${String(seasonStart + 1).slice(-2)}`;
+  const openFootballResults = await mapLimit(openFootballLeagues, 4, league =>
+    settleProvider(`OpenFootball · ${league.leagueId}`, async () => {
+      const url = `https://raw.githubusercontent.com/openfootball/football.json/master/${footballSeason}/${league.code}.json`;
+      return parseOpenFootballEvents(league, await fetchJson(url));
+    })
+  );
+
+  const chileanResults = chileanSearch
+    ? await mapLimit(CHILEAN_COMPETITIONS, 4, competition =>
+      settleProvider(`Campeonato Chileno · ${competition.label}`, () => loadChileanCompetition(competition)))
+    : [];
   const optionalProviders = [];
   if (includeFootballProviders && process.env.FOOTBALL_DATA_KEY) {
     optionalProviders.push(settleProvider("Football-Data.org", async () => {
@@ -720,8 +1182,14 @@ async function loadEvents(now = new Date(), filters = {}) {
     }));
   }
   const optionalResults = await Promise.all(optionalProviders);
-  const providerResults = [...espnResults, ...openLigaResults, ...optionalResults];
+  const providerResults = [...espnResults, ...openLigaResults, ...openFootballResults, ...chileanResults, ...optionalResults];
   const events = mergeEvents(providerResults.map(result => result.items));
+  const historicalEvents = providerResults.flatMap(result => result.items);
+  for (const event of events) {
+    if (event.sport !== "Fútbol" || (event.quickForecast && event.quickForecast.picks && event.quickForecast.picks.length)) continue;
+    const historicalForecast = buildHistoricalEventForecast(event, historicalEvents);
+    if (historicalForecast) event.quickForecast = historicalForecast;
+  }
   const oddsResult = optionalResults.find(result => result.name === "The Odds API");
   const oddsMatched = oddsResult && !oddsResult.error ? applyMarketConsensus(events, oddsResult.items) : 0;
   const providers = providerResults.map(result => ({
@@ -755,13 +1223,13 @@ async function loadEvents(now = new Date(), filters = {}) {
   providers.push(
     { name: "TheSportsDB", status: "unavailable", note: "El endpoint público consultado respondió HTTP 403; no se automatiza el acceso." },
     { name: "SofaScore", status: "unavailable", note: "Acceso al sitio respondido con HTTP 403; no se omiten sus bloqueos." },
-    { name: "Scores24", status: "not_integrated", note: "No se validó una API pública autorizada para datos de pronóstico." },
+    { name: "Scores24", status: "not_integrated", note: "Ofrece API/feed oficial con acceso de socios; faltan credenciales y esquema del feed en este proyecto." },
     { name: "SportyTrader", status: "unavailable", note: "Acceso del servidor respondido con HTTP 403; no se automatiza ni sortea el bloqueo." },
     { name: "BetMines", status: "unavailable", note: "Acceso al sitio respondido con HTTP 403; no se omiten sus bloqueos." }
   );
   const hasSuccessfulProvider = providers.some(provider => provider.status === "ok");
-  const coverageNote = daysAhead && !canLoadFutureEspn && !filters.lg
-    ? "Para reducir consultas redundantes, ESPN amplía la ventana futura al filtrar NBA, UFC, Tenis o una liga concreta. OpenLigaDB aporta sus calendarios de temporada; con FOOTBALL_DATA_KEY, Football-Data.org consulta las fechas seleccionadas."
+  const coverageNote = filters.q && (!filters.rg || filters.rg === "today")
+    ? "Al buscar un equipo con rango Hoy, se revisan también los próximos 30 días en los calendarios disponibles."
     : null;
   return {
     items: events,
@@ -953,22 +1421,52 @@ function combineResultRates(homeGames, awayGames, selectResult) {
   const homeRecord = recordSummary(homeResults.map(result => ({ result })));
   const awayRecord = recordSummary(awayResults.map(result => ({ result })));
   const raw = [
-    { outcome: "Gana el local", probability: (homeRecord.wins / homeResults.length + awayRecord.losses / awayResults.length) / 2 },
-    { outcome: "Empate", probability: (homeRecord.draws / homeResults.length + awayRecord.draws / awayResults.length) / 2 },
-    { outcome: "Gana el visitante", probability: (homeRecord.losses / homeResults.length + awayRecord.wins / awayResults.length) / 2 }
+    { outcome: "Gana el local", count: (homeRecord.wins + awayRecord.losses) / 2 },
+    { outcome: "Empate", count: (homeRecord.draws + awayRecord.draws) / 2 },
+    { outcome: "Gana el visitante", count: (homeRecord.losses + awayRecord.wins) / 2 }
   ];
-  const total = raw.reduce((sum, outcome) => sum + outcome.probability, 0);
-  if (!total) return { available: false, sampleSize: homeResults.length + awayResults.length, message: NO_VERIFIED_DATA, outcomes: [] };
+  // A small symmetric Dirichlet prior keeps tiny samples from producing 0% or 100%.
+  // Keep the unadjusted frequency alongside the estimate so its effect stays visible.
+  const sampleSize = homeResults.length + awayResults.length;
+  const effectiveSample = raw.reduce((sum, outcome) => sum + outcome.count, 0);
+  const priorPerOutcome = 1;
+  const denominator = effectiveSample + priorPerOutcome * raw.length;
   const outcomes = raw.map(outcome => ({
     outcome: outcome.outcome,
-    probability: Math.round(outcome.probability / total * 100)
+    observedProbability: Math.round(outcome.count / effectiveSample * 100),
+    probability: Math.round((outcome.count + priorPerOutcome) / denominator * 100)
   }));
   outcomes[0].probability += 100 - outcomes.reduce((sum, outcome) => sum + outcome.probability, 0);
   return {
     available: true,
-    sampleSize: homeResults.length + awayResults.length,
+    sampleSize,
+    effectiveSampleSize: Number(effectiveSample.toFixed(2)),
     split: { homeTeamGames: homeResults.length, awayTeamGames: awayResults.length },
+    method: "Frecuencia combinada de ambos equipos con suavizado Dirichlet simétrico (1 observación previa por resultado); no está calibrado y no sustituye las cuotas del mercado.",
     outcomes
+  };
+}
+
+function extractMatchContext(summary) {
+  const competition = summary && summary.header && summary.header.competitions
+    && summary.header.competitions[0] || {};
+  const venue = competition.venue || summary && summary.gameInfo && summary.gameInfo.venue || {};
+  const address = venue.address || {};
+  const coordinates = venue.coordinates || venue.location || {};
+  const officials = Array.isArray(competition.officials) ? competition.officials
+    : Array.isArray(summary && summary.gameInfo && summary.gameInfo.officials) ? summary.gameInfo.officials : [];
+  return {
+    venue: venue.fullName || venue.name || null,
+    city: address.city || address.summary || null,
+    country: address.country && (address.country.name || address.country) || null,
+    coordinates: {
+      latitude: Number(coordinates.latitude ?? coordinates.lat),
+      longitude: Number(coordinates.longitude ?? coordinates.lon ?? coordinates.lng)
+    },
+    officials: officials.map(person => person.displayName || person.fullName || person.name).filter(Boolean),
+    weather: null,
+    altitude: null,
+    lineups: null
   };
 }
 
@@ -1293,7 +1791,7 @@ function buildFootballMarkets(homeGames, awayGames, homeName, awayName, tourname
     source: "ESPN · resúmenes/boxscores históricos",
     windowPerTeam: 5,
     minimumPrincipalSample: 8,
-    methodology: "Frecuencias y promedios observados en partidos finalizados anteriores al evento. Porcentajes empíricos; no son probabilidades calibradas. Cada apartado informa su muestra y omite estadísticas ausentes.",
+    methodology: "Frecuencias y promedios observados en partidos finalizados anteriores al evento. El 1X2 aplica un suavizado Dirichlet simétrico para moderar extremos de muestras pequeñas y muestra también la frecuencia observada. No es un modelo calibrado; cada apartado informa su muestra y omite estadísticas ausentes.",
     principal: principal
       ? { ...principal, context: contextShort, explanation: `Observado en ${principal.sampleSize} apariciones de los últimos encuentros${context.length ? `; ${context.join("; ")}` : ""}.` }
       : { selection: NO_VERIFIED_DATA, probability: null, sampleSize: 0, explanation: "No hay una señal con muestra verificable suficiente." },
@@ -1482,6 +1980,25 @@ async function loadAnalysis(item) {
   const h2h = summaryResult.error
     ? { summary: null, games: [] }
     : parseHeadToHead(summary, item.espn.homeId, item.espn.awayId);
+  const matchContext = summaryResult.error ? extractMatchContext(null) : extractMatchContext(summary);
+  if (!matchContext.venue && item.venue) matchContext.venue = item.venue;
+  if (!matchContext.city && item.venueLocation && item.venueLocation.city) matchContext.city = item.venueLocation.city;
+  if (!matchContext.country && item.venueLocation && item.venueLocation.country) matchContext.country = item.venueLocation.country;
+  if (!Number.isFinite(matchContext.coordinates.latitude) && item.venueLocation) {
+    matchContext.coordinates = item.venueLocation.coordinates;
+  }
+  if (item.sport === "Fútbol") {
+    try {
+      const environmental = await loadEnvironmentalContext(matchContext, item.timestamp);
+      matchContext.location = environmental.location;
+      matchContext.altitude = environmental.altitude;
+      matchContext.weather = environmental.weather;
+      matchContext.environmentSource = environmental.source;
+      if (environmental.warning) warnings.push(environmental.warning);
+    } catch (error) {
+      warnings.push(`Open-Meteo: ${providerError(error)}`);
+    }
+  }
   const injuriesAvailable = Boolean(injuryResult && !injuryResult.error);
   const round = item.round
     || (summary && summary.header && summary.header.competitions && summary.header.competitions[0]
@@ -1506,6 +2023,7 @@ async function loadAnalysis(item) {
       { side: "Visitante fuera", team: item.participants.away.name, ...awayVenue }
     ],
     headToHead: h2h,
+    matchContext,
     injuries: injuriesAvailable
       ? extractInjuries(injuryResult.items, item.espn.homeId, item.espn.awayId)
       : null,
@@ -1550,11 +2068,12 @@ function isSameLocalDay(timestamp, now) {
 
 function withinRange(item, range, now) {
   if (item.state === "post") return false;
+  if (range === "all") return item.state === "in" || item.timestamp >= now.getTime();
   if (range === "live") return item.state === "in";
   if (range === "today") return item.state === "in" || isSameLocalDay(item.timestamp, now);
   if (range === "upcoming") {
     return item.state === "in"
-      || (item.timestamp >= now.getTime() && item.timestamp <= now.getTime() + 7 * 24 * 3600000);
+      || (item.timestamp >= now.getTime() && item.timestamp <= now.getTime() + 30 * 24 * 3600000);
   }
   const hoursByRange = { "3h": 3, "6h": 6, "12h": 12, "1d": 24, "2d": 48, "3d": 72, "7d": 168 };
   const hours = hoursByRange[range];
@@ -1562,16 +2081,79 @@ function withinRange(item, range, now) {
   return item.state === "in" || (item.timestamp >= now.getTime() && item.timestamp <= now.getTime() + hours * 3600000);
 }
 
+function editDistance(left, right) {
+  const matrix = Array.from({ length: left.length + 1 }, () => Array(right.length + 1).fill(0));
+  for (let i = 0; i <= left.length; i++) matrix[i][0] = i;
+  for (let j = 0; j <= right.length; j++) matrix[0][j] = j;
+  for (let i = 1; i <= left.length; i++) {
+    for (let j = 1; j <= right.length; j++) {
+      matrix[i][j] = Math.min(matrix[i - 1][j] + 1, matrix[i][j - 1] + 1,
+        matrix[i - 1][j - 1] + (left[i - 1] === right[j - 1] ? 0 : 1));
+      if (i > 1 && j > 1 && left[i - 1] === right[j - 2] && left[i - 2] === right[j - 1]) {
+        matrix[i][j] = Math.min(matrix[i][j], matrix[i - 2][j - 2] + 1);
+      }
+    }
+  }
+  return matrix[left.length][right.length];
+}
+
+function searchTermMatches(term, tokens, usedTokens) {
+  const tolerance = term.length >= 9 ? 2 : term.length >= 5 ? 1 : 0;
+  const matchIndex = tokens.findIndex((token, index) => !usedTokens.has(index)
+    && (token === term || (tolerance && Math.abs(token.length - term.length) <= tolerance
+      && editDistance(token, term) <= tolerance)));
+  if (matchIndex < 0) return false;
+  usedTokens.add(matchIndex);
+  return true;
+}
 function searchItems(items, query = {}) {
   const now = query.now instanceof Date ? query.now : new Date();
   const terms = norm(query.q || "").split(/\s+/).filter(Boolean);
-  return items.filter(item => {
+  const range = query.rg === "all" ? "all"
+    : terms.length && (!query.rg || query.rg === "today") ? "upcoming" : query.rg || "today";
+  return items.map(item => {
     if (query.sp && item.sport !== query.sp) return false;
     if (query.lg && item.leagueId !== query.lg) return false;
-    if (!withinRange(item, query.rg || "today", now)) return false;
-    const haystack = norm(`${item.title} ${item.sport} ${item.league} ${item.venue}`);
-    return terms.every(term => haystack.includes(term));
-  });
+    if (!withinRange(item, range, now)) return false;
+    const home = item.participants && item.participants.home && item.participants.home.name || "";
+    const away = item.participants && item.participants.away && item.participants.away.name || "";
+    const fields = [item.title, home, away, item.sport, item.league, item.venue].map(norm);
+    const queryTeamKey = teamKey(query.q);
+    const exactTeamMatch = queryTeamKey.length >= 4
+      && [teamKey(home), teamKey(away)].includes(queryTeamKey);
+    const tokens = fields.flatMap(field => field.split(/[^a-z0-9]+/).filter(Boolean));
+    const usedTokens = new Set();
+    if (terms.length && !exactTeamMatch && !terms.every(term => searchTermMatches(term, tokens, usedTokens))) return false;
+    const haystack = fields.join(" ");
+    const relevance = terms.reduce((score, term) => score + (fields.some(field => field.split(/[^a-z0-9]+/).includes(term)) ? 2 : 1), 0)
+      + (terms.length && haystack.includes(terms.join(" ")) ? 3 : 0);
+    return { item, relevance };
+  }).filter(Boolean).sort((left, right) => terms.length
+    ? right.relevance - left.relevance || left.item.timestamp - right.item.timestamp
+    : left.item.timestamp - right.item.timestamp).map(result => result.item);
+}
+
+function searchSuggestions(items, query = {}) {
+  const term = norm(query.q || "").trim();
+  if (term.length < 2) return [];
+  const range = query.rg === "today" ? "upcoming" : query.rg || "upcoming";
+  const candidates = searchItems(items, { sp: query.sp, lg: query.lg, rg: range });
+  const names = new Map();
+  for (const item of candidates) {
+    for (const name of [item.participants && item.participants.home && item.participants.home.name,
+      item.participants && item.participants.away && item.participants.away.name]) {
+      if (!name) continue;
+      const normalized = norm(name);
+      const tokens = normalized.split(/[^a-z0-9]+/).filter(Boolean);
+      if (normalized.includes(term) || normalized.replace(/\s+/g, "").includes(term.replace(/\s+/g, ""))
+        || term.split(/\s+/).every(word => tokens.some(token => token.startsWith(word)))) {
+        const score = normalized.startsWith(term) ? 2 : 1;
+        names.set(name, Math.max(names.get(name) || 0, score));
+      }
+    }
+  }
+  return [...names].sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0], "es"))
+    .slice(0, 10).map(([name]) => name);
 }
 
 function listLeagues() {
@@ -1608,5 +2190,6 @@ module.exports = {
   parseCompletedGames,
   parseEspnEvents,
   parseOpenLigaEvents,
-  searchItems
+  searchItems,
+  searchSuggestions
 };
