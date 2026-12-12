@@ -29,7 +29,7 @@ button.sec{background:#1b2a40;color:var(--ink);border:1px solid var(--line)}
 #stat b{color:var(--gr)}
 .hint{font-size:12px;color:var(--mut);margin:8px 2px 0}
 h2{font-size:17px;margin:32px 0 12px;color:var(--cy)}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(295px,1fr));gap:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,295px),1fr));gap:16px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;display:flex;flex-direction:column;gap:10px}
 .card.live{border-color:var(--rd)}
 .hd{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:12px;flex-wrap:wrap}
@@ -66,6 +66,10 @@ h2{font-size:17px;margin:32px 0 12px;color:var(--cy)}
 .market-principal{border-color:#237b68;color:var(--gr)}
 .notice{color:var(--am)!important}
 .empty{text-align:center;color:var(--mut);padding:30px 0}
+.results-toolbar{max-width:1040px;margin:14px auto 0;display:flex;align-items:center;gap:10px;color:var(--mut);font-size:13px}
+.results-toolbar button{width:46px;height:42px;padding:8px;font-size:20px}
+.results-toolbar select{flex:0 1 220px;min-width:180px;padding:9px 12px}
+[hidden]{display:none!important}
 </style>
 </head>
 <body>
@@ -87,37 +91,32 @@ h2{font-size:17px;margin:32px 0 12px;color:var(--cy)}
 
   <div class="panel">
     <div class="row">
-      <input id="q" type="search" placeholder="Buscar equipo, peleador, tenista, torneo o estadio..." autocomplete="off" aria-label="Buscar">
+      <input id="q" type="search" list="teamSuggestions" placeholder="Buscar equipo, liga o partido..." autocomplete="off" aria-label="Buscar equipo, liga o partido">
+      <datalist id="teamSuggestions"></datalist>
       <button id="go" type="button">Buscar</button>
       <button id="ref" class="sec" type="button">Actualizar</button>
       <button id="clr" class="sec" type="button">Limpiar</button>
     </div>
-    <div class="row">
-      <select id="sp" aria-label="Deporte">
-        <option value="">Todos (UFC, Fútbol, Tenis, NBA)</option>
-        <option value="UFC">UFC</option>
-        <option value="Fútbol">Fútbol</option>
-        <option value="Tenis">Tenis</option>
-        <option value="NBA">NBA</option>
-      </select>
-      <select id="lg" aria-label="Liga o torneo" hidden>
-        <option value="">Todas las ligas y torneos</option>
-      </select>
-      <select id="rg" aria-label="Rango">
-        <option value="live">En vivo</option>
-        <option value="today" selected>Hoy</option>
-        <option value="3h">Dentro de 3 horas</option>
-        <option value="6h">Dentro de 6 horas</option>
-        <option value="12h">Dentro de 12 horas</option>
-        <option value="1d">1 día</option>
-        <option value="2d">2 días</option>
-        <option value="3d">3 días</option>
-        <option value="7d">7 días</option>
-        <option value="upcoming">Proximos</option>
-      </select>
-    </div>
     <div id="stat" role="status" aria-live="polite">Resultados encontrados: <b>0</b></div>
-    <div class="hint" id="srcLine">ESPN muestra cuotas publicadas cuando están disponibles. Para consenso multi-casa, configura ODDS_API_KEY y selecciona una liga compatible.</div>
+    <div class="hint" id="srcLine">Buscamos eventos en ESPN, OpenLigaDB y OpenFootball; Football-Data.org se suma si configuras una clave.</div>
+    <div class="hint" id="learningLine" aria-live="polite">Preparando seguimiento de resultados finalizados…</div>
+  </div>
+
+  <div class="results-toolbar" id="resultsToolbar" hidden>
+    <button id="timeToggle" class="sec" type="button" title="Filtrar por tiempo" aria-label="Filtrar resultados por tiempo" aria-expanded="false">🕒</button>
+    <select id="timeFilter" aria-label="Filtrar resultados por tiempo" hidden>
+      <option value="all">Todos los partidos encontrados</option>
+      <option value="live">En vivo</option>
+      <option value="today">Hoy</option>
+      <option value="3h">Próximas 3 horas</option>
+      <option value="6h">Próximas 6 horas</option>
+      <option value="12h">Próximas 12 horas</option>
+      <option value="1d">Próximo día</option>
+      <option value="3d">Próximos 3 días</option>
+      <option value="7d">Próximos 7 días</option>
+      <option value="30d">Próximos 30 días</option>
+    </select>
+    <span id="timeFilterSummary">Todos los partidos encontrados</span>
   </div>
 
   <div id="out"></div>
@@ -127,12 +126,14 @@ h2{font-size:17px;margin:32px 0 12px;color:var(--cy)}
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
+const MIN_FORECAST_PERCENT = 80;
+const aboveForecastThreshold = picks => (Array.isArray(picks) ? picks : [])
+  .filter(pick => Number(pick.probability) > MIN_FORECAST_PERCENT);
 
 let ALL_ITEMS = [];
-let ALL_LEAGUES = [];
 let SOURCES_USED = [];
 let requestSequence = 0;
-let searchTimer = null;
+
 let cardAnalysisObserver = null;
 const ANALYSIS_DATA = new Map();
 const ANALYSIS_REQUESTS = new Map();
@@ -140,46 +141,41 @@ const ANALYSIS_QUEUE = [];
 let activeCardAnalyses = 0;
 const MAX_ACTIVE_CARD_ANALYSES = 2;
 
-function syncLeagueSelector() {
-  const spVal = $("sp").value;
-  const sel = $("lg");
-  const isFootball = spVal === "Fútbol";
-  sel.hidden = !isFootball;
-
-  if (!isFootball) {
-    sel.value = "";
-    return;
-  }
-
-  const prev = sel.value;
-  const footballLeagues = ALL_LEAGUES.filter(l => l.sport === "Fútbol");
-  sel.innerHTML = `<option value="">Todas las ligas y torneos</option>` + footballLeagues.map(l =>
-    `<option value="${esc(l.id)}">${esc(l.label)}</option>`
-  ).join("");
-  sel.value = footballLeagues.some(l => l.id === prev) ? prev : "";
-}
-
-async function loadLeagues() {
+async function updateLearningStatus() {
+  const line = $("learningLine");
+  if (!line) return;
   try {
-    const r = await fetch("/api/ligas");
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const d = await r.json();
-    ALL_LEAGUES = Array.isArray(d.leagues) ? d.leagues : [];
-    syncLeagueSelector();
-  } catch (error) {
-    ALL_LEAGUES = [];
-    $("srcLine").textContent = `No se pudieron cargar las ligas: ${error.message}`;
+    const response = await fetch("/api/aprendizaje");
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const summary = await response.json();
+    line.textContent = summary.evaluatedPredictions
+      ? `Autoajuste: ${summary.evaluatedPredictions} pronósticos evaluados; las probabilidades se recalibran al acumular muestra por tipo.`
+      : "Autoajuste: se evaluarán los pronósticos guardados cuando terminen los encuentros.";
+  } catch (_error) {
+    line.textContent = "Seguimiento de resultados temporalmente no disponible.";
   }
 }
 
 async function searchAll(forceRefresh = false) {
   const sequence = ++requestSequence;
+  const queryText = $("q").value.trim();
+  if (!queryText) {
+    ALL_ITEMS = [];
+    $("resultsToolbar").hidden = true;
+    $("stat").innerHTML = `Escribe un equipo o campeonato y presiona <b>Buscar</b>.`;
+    $("srcLine").textContent = "Se consultarán calendarios oficiales según tu búsqueda.";
+    $("out").innerHTML = `<div class="empty">Busca un equipo, liga o torneo chileno para ver sus próximos partidos.</div>`;
+    return;
+  }
+  $("timeFilter").value = "all";
+  $("stat").innerHTML = `Buscando <b>${esc($("q").value.trim() || "partidos próximos")}</b>…`;
+  $("srcLine").textContent = "Consultando calendarios deportivos; puede tardar unos segundos.";
 
   const params = new URLSearchParams({
-    q: $("q").value.trim(),
-    sp: $("sp").value,
-    lg: $("sp").value === "Fútbol" ? $("lg").value : "",
-    rg: $("rg").value
+    q: queryText,
+    sp: "",
+    lg: "",
+    rg: "all"
   });
   if (forceRefresh) params.set("refresh", "1");
 
@@ -190,12 +186,31 @@ async function searchAll(forceRefresh = false) {
     if (sequence !== requestSequence) return;
     ALL_ITEMS = Array.isArray(data.results) ? data.results : [];
     SOURCES_USED = Array.isArray(data.sourcesUsed) ? data.sourcesUsed : [];
+    const suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
+    $("teamSuggestions").innerHTML = suggestions.map(name => `<option value="${esc(name)}"></option>`).join("");
     const unavailableProviders = Array.isArray(data.providers)
-      ? data.providers.filter(provider => ["error", "not_configured", "select_league", "unsupported_league", "unsupported_sport", "unavailable", "not_integrated"].includes(provider.status))
+      ? data.providers.filter(provider => provider.status === "error"
+        && /^(ESPN ·|OpenLigaDB ·|OpenFootball ·|Football-Data\.org$)/.test(provider.name))
       : [];
+    const actualProviders = Array.isArray(data.providers) ? data.providers.filter(provider =>
+      /^(ESPN ·|OpenLigaDB ·|OpenFootball ·|Football-Data\.org$)/.test(provider.name)) : [];
+    const providerTotals = new Map();
+    actualProviders.forEach(provider => {
+      const source = provider.name.startsWith("ESPN ·") ? "ESPN"
+        : provider.name.startsWith("OpenLigaDB ·") ? "OpenLigaDB"
+          : provider.name.startsWith("OpenFootball ·") ? "OpenFootball" : "Football-Data.org";
+      const total = providerTotals.get(source) || { events: 0, calls: 0, failures: 0 };
+      total.events += Number(provider.events) || 0;
+      total.calls++;
+      if (provider.status === "error") total.failures++;
+      providerTotals.set(source, total);
+    });
+    const queriedSources = [...providerTotals].map(([source, total]) =>
+      `${source}: ${total.events} eventos en ${total.calls} consultas${total.failures ? ` · ${total.failures} fallidas` : ""}`
+    ).join(" · ");
     $("srcLine").textContent = [
-      `Fuentes con eventos: ${SOURCES_USED.join(" · ") || "ninguna en este filtro"}`,
-      unavailableProviders.map(provider => `${provider.name}: ${provider.note || provider.error}`).join(" · "),
+      SOURCES_USED.length ? `Fuentes con coincidencias: ${SOURCES_USED.join(" · ")}` : `Fuentes consultadas: ${queriedSources || "ninguna"}`,
+      unavailableProviders.length ? `Fallos de consulta: ${[...new Set(unavailableProviders.map(provider => provider.name.split(" · ")[0]))].join(", ")}` : "",
       data.stale ? (data.warning || "Se muestran datos en caché.") : "",
       data.coverageNote || ""
     ].filter(Boolean).join(" · ");
@@ -209,6 +224,7 @@ async function searchAll(forceRefresh = false) {
     $("srcLine").textContent = `No hay resultados verificables: ${error.message}`;
   }
   renderResults();
+  updateLearningStatus();
 }
 
 function formatRecord(record) {
@@ -221,6 +237,21 @@ function formatDate(timestamp) {
   });
 }
 
+function filterItemsByTime(items, filter) {
+  if (!filter || filter === "all") return items;
+  const now = Date.now();
+  if (filter === "live") return items.filter(item => item.state === "in");
+  if (filter === "today") {
+    const today = new Date(now).toLocaleDateString("en-CA", { timeZone: "America/Santiago" });
+    return items.filter(item => new Date(item.timestamp).toLocaleDateString("en-CA", { timeZone: "America/Santiago" }) === today);
+  }
+  const hoursByFilter = { "3h": 3, "6h": 6, "12h": 12, "1d": 24, "3d": 72, "7d": 168, "30d": 720 };
+  const hours = hoursByFilter[filter];
+  if (!hours) return items;
+  const until = now + hours * 60 * 60 * 1000;
+  return items.filter(item => item.state === "in" || item.timestamp <= until);
+}
+
 function formatShortForm(participant) {
   const sequence = participant && participant.formStats && participant.formStats.sequence || "";
   const labels = { W: "V", D: "E", L: "P" };
@@ -228,51 +259,47 @@ function formatShortForm(participant) {
 }
 
 function renderQuickPrediction(forecast, item) {
-  const picks = forecast && forecast.available && Array.isArray(forecast.picks) ? forecast.picks : [];
+  if (item.espn && item.sport === "Fútbol") {
+    return `<div class="pick-kicker">Pronóstico principal · frecuencia observada</div><div class="pick-main">Preparando análisis verificable…</div><div class="pick-context" data-analysis-status>Se ordenará la selección principal y las 3 alternativas con los datos disponibles del partido.</div>`;
+  }
+  const picks = aboveForecastThreshold(forecast && forecast.available ? forecast.picks : []);
   if (!picks.length) {
-    const analysisStatus = item.sport === "Fútbol" && item.espn
-      ? `<div class="pick-context" data-analysis-status>Ranking multi-mercado: verificando muestra…</div>`
-      : "";
-    return `<div class="pick-kicker">1X2 · muestra insuficiente</div><div class="pick-main">Sin selección verificable</div><div class="pick-context">No hay datos comparables suficientes.</div>${analysisStatus}`;
+    return `<div class="pick-kicker">Filtro de pronósticos · más de ${MIN_FORECAST_PERCENT}%</div><div class="pick-main">Sin selección superior al ${MIN_FORECAST_PERCENT}%</div><div class="pick-context">${esc(forecast && forecast.detail || "No hay datos comparables suficientes en las fuentes consultadas.")}</div>`;
   }
   const main = picks[0];
-  const homeForm = formatShortForm(item.participants && item.participants.home);
-  const awayForm = formatShortForm(item.participants && item.participants.away);
   const market = forecast.market;
   const context = market
     ? market.source === "The Odds API"
       ? `Consenso publicado · ${market.bookmakersCount} casas`
       : `Cuota publicada · ${market.bookmaker || market.source}`
-    : homeForm && awayForm
-      ? `Forma ESPN · ${homeForm} / ${awayForm}`
-      : "Frecuencia descriptiva ESPN";
+    : forecast.basis || "Tendencias de resultados recientes";
   const alternatives = picks.slice(1, 4).map((pick, index) =>
-    `<div class="pick-alt"><span class="pick-rank">${index + 1}.</span><span>${esc(pick.outcome)}</span><span class="pick-support">${esc(pick.probability)}%</span></div>`
+    `<div class="pick-alt"><span class="pick-rank">${index + 1}.</span><span>${esc(pick.selection || pick.outcome)}</span><span class="pick-support">${esc(pick.probability)}%${pick.support ? ` · ${esc(pick.support)}` : ""}</span></div>`
   ).join("");
   const analysisStatus = item.sport === "Fútbol" && item.espn
     ? `<div class="pick-context" data-analysis-status>Ranking multi-mercado: verificando muestra…</div>`
     : "";
-  return `<div class="pick-kicker">Pronóstico 1X2</div><div class="pick-main">${esc(main.outcome)} · ${esc(main.probability)}%</div><div class="pick-context">${esc(context)}</div>${alternatives ? `<div class="pick-list">${alternatives}</div>` : ""}${analysisStatus}`;
+  return `<div class="pick-kicker">Pronósticos superiores al ${MIN_FORECAST_PERCENT}% · ${market ? "mercado" : "frecuencia observada"}</div><div class="pick-main">${esc(main.selection || main.outcome)} · ${esc(main.probability)}%</div><div class="pick-context">${esc(main.support || "")}${main.support ? " · " : ""}${esc(forecast.detail || context)}</div>${alternatives ? `<div class="pick-list">${alternatives}</div>` : ""}${analysisStatus}`;
 }
 
 function renderRankedPrediction(markets) {
-  const picks = markets && Array.isArray(markets.recommendedPicks) ? markets.recommendedPicks : [];
+  const picks = aboveForecastThreshold(markets && markets.recommendedPicks);
   if (!picks.length) {
-    return `<div class="pick-kicker">Pronóstico estadístico principal</div><div class="pick-main">Sin selección verificable</div><div class="pick-context">Muestra inferior al mínimo verificable.</div>`;
+    return `<div class="pick-kicker">Filtro de pronósticos · más de ${MIN_FORECAST_PERCENT}%</div><div class="pick-main">Sin selección superior al ${MIN_FORECAST_PERCENT}%</div><div class="pick-context">Las opciones con porcentajes menores se ocultan.</div>`;
   }
   const principal = picks[0];
   const alternatives = picks.slice(1, 4).map((pick, index) =>
     `<div class="pick-alt"><span class="pick-rank">${index + 1}.</span><span>${esc(pick.selection)}</span><span class="pick-support">${esc(pick.probability)}% · ${esc(pick.support)}</span></div>`
   ).join("");
-  return `<div class="pick-kicker">Principal · frecuencia histórica</div><div class="pick-main">${esc(principal.selection)} · ${esc(principal.probability)}%</div><div class="pick-context">${esc(principal.support)} · ${esc(principal.context || "ESPN · muestra verificable")}</div>${alternatives ? `<div class="pick-list">${alternatives}</div>` : ""}`;
+  return `<div class="pick-kicker">Pronósticos superiores al ${MIN_FORECAST_PERCENT}% · frecuencia observada</div><div class="pick-main">${esc(principal.selection)} · ${esc(principal.probability)}%</div><div class="pick-context">Frecuencia observada en ${esc(principal.support)} · ${esc(principal.context || "ESPN · muestra verificable")}.</div>${alternatives ? `<div class="pick-list">${alternatives}</div>` : ""}`;
 }
 
 function renderMarketOutcome(market) {
   if (!market || !market.available) return `<p class="market-muted">${esc(market && market.message || "Sin datos verificables en fuente")}</p>`;
-  const outcomes = (market.outcomes || []).map(outcome =>
-    `<p>${esc(outcome.outcome)}: ${outcome.probability == null ? "Sin datos verificables en fuente" : `${esc(outcome.probability)}%${outcome.hits == null ? "" : ` (${esc(outcome.hits)}/${esc(outcome.sampleSize)})`}`}</p>`
+  const outcomes = aboveForecastThreshold(market.outcomes).map(outcome =>
+    `<p>${esc(outcome.outcome)}: ${outcome.probability == null ? "Sin datos verificables en fuente" : `${esc(outcome.probability)}%${outcome.observedProbability == null ? "" : ` <span class="market-muted">(frecuencia observada ${esc(outcome.observedProbability)}%)</span>`}${outcome.hits == null ? "" : ` (${esc(outcome.hits)}/${esc(outcome.sampleSize)})`}`}</p>`
   ).join("");
-  return `${outcomes || `<p class="market-muted">Sin datos verificables en fuente</p>`}<p class="market-muted">Muestra: ${esc(market.sampleSize)} partidos</p>`;
+  return `${outcomes || `<p class="market-muted">Ningún pronóstico supera el ${MIN_FORECAST_PERCENT}%.</p>`}<p class="market-muted">Muestra: ${esc(market.sampleSize)} partidos</p>`;
 }
 
 function renderMarketAverage(label, value) {
@@ -288,19 +315,23 @@ function renderMarketRate(label, rate) {
 }
 
 function renderTotalLines(markets, name) {
-  return (markets || []).map(market =>
-    `<p>${esc(name)} ${esc(market.line)} · Más: ${market.over.sampleSize ? `${esc(market.over.probability)}% (${esc(market.over.hits)}/${esc(market.over.sampleSize)})` : "Sin datos verificables en fuente"} · Menos: ${market.under.sampleSize ? `${esc(market.under.probability)}% (${esc(market.under.hits)}/${esc(market.under.sampleSize)})` : "Sin datos verificables en fuente"}</p>`
-  ).join("");
+  return (markets || []).map(market => {
+    const formatSide = side => side && Number(side.probability) > MIN_FORECAST_PERCENT
+      ? `${esc(side.probability)}% (${esc(side.hits)}/${esc(side.sampleSize)})`
+      : "Oculto: no supera 80%";
+    return `<p>${esc(name)} ${esc(market.line)} · Más: ${formatSide(market.over)} · Menos: ${formatSide(market.under)}</p>`;
+  }).join("");
 }
 
 function renderFootballMarkets(markets) {
   if (!markets) return "";
   const sections = [];
-  const principal = markets.principal || {};
-  const principalAlternatives = (markets.recommendedPicks || []).slice(1, 4).map((pick, index) =>
+  const qualifiedPicks = aboveForecastThreshold(markets.recommendedPicks);
+  const principal = qualifiedPicks[0] || {};
+  const principalAlternatives = qualifiedPicks.slice(1, 4).map((pick, index) =>
     `<p>${index + 1}. ${esc(pick.selection)} · ${esc(pick.probability)}% (${esc(pick.support)})</p>`
   ).join("");
-  sections.push(`<div class="market-block market-principal"><h5>Pronóstico principal · frecuencia histórica</h5><p><b>${esc(principal.selection || "Sin datos verificables en fuente")}${principal.probability == null ? "" : ` · ${esc(principal.probability)}%`}</b></p><p>${esc(principal.context || "Muestra verificable insuficiente.")}</p>${principalAlternatives}</div>`);
+  sections.push(`<div class="market-block market-principal"><h5>Pronósticos superiores al ${MIN_FORECAST_PERCENT}% · frecuencia histórica</h5><p><b>${esc(principal.selection || `Sin selección superior al ${MIN_FORECAST_PERCENT}%`)}${principal.probability == null ? "" : ` · ${esc(principal.probability)}%`}</b></p><p>${esc(principal.context || "Las opciones con porcentajes menores se ocultan.")}</p>${principalAlternatives}</div>`);
 
   const results = markets.resultAndHalves || {};
   sections.push(`<div class="market-block"><h5>Resultado y mitades</h5><b>1X2</b>${renderMarketOutcome(results.fullTime)}<b>Doble oportunidad</b>${renderMarketOutcome(results.doubleChance)}<b>Resultado 1ª mitad</b>${renderMarketOutcome(results.firstHalf)}<b>Ganar al menos una mitad</b>${(results.atLeastOneHalf && results.atLeastOneHalf.available)
@@ -350,6 +381,26 @@ function renderAnalysis(data) {
   const sections = [];
   if (data.markets) sections.push(renderFootballMarkets(data.markets));
   sections.push(`<p><b>Tendencia descriptiva:</b> ${esc(data.tendency.label)}</p><p>${esc(data.tendency.method)}</p>`);
+
+  const context = data.matchContext || {};
+  const officials = context.officials && context.officials.length
+    ? context.officials.map(esc).join(", ") : "No informados por la fuente consultada.";
+  const weather = context.weather;
+  const weatherText = weather
+    ? `${esc(weather.description || "Tiempo no especificado")}${weather.temperatureC == null ? "" : ` · ${esc(weather.temperatureC)} °C`}${weather.precipitationProbability == null ? "" : ` · lluvia ${esc(weather.precipitationProbability)}%`}${weather.precipitationMm == null ? "" : ` · precipitación ${esc(weather.precipitationMm)} mm`}${weather.windKmh == null ? "" : ` · viento ${esc(weather.windKmh)} km/h`} · ${esc(weather.location || "ubicación geocodificada")} · ${esc(new Date(weather.at).toLocaleString("es-CL", { dateStyle: "medium", timeStyle: "short", timeZone: "America/Santiago" }))} · Open-Meteo`
+    : "Pronóstico horario no disponible para esa ubicación o fecha.";
+  const altitudeText = context.altitude == null
+    ? "No disponible en Open-Meteo para la ubicación encontrada."
+    : `Aproximadamente ${esc(context.altitude)} m sobre el nivel del mar, según Open-Meteo y el terreno de la ubicación geocodificada${context.location && context.location.name ? ` (${esc(context.location.name)})` : ""}; puede diferir de la altura exacta de la cancha.`;
+  const contextRows = [
+    `<li>Estadio: ${esc(context.venue || "No informado por la fuente consultada.")}</li>`,
+    `<li>Ciudad: ${esc(context.city || "No informada por la fuente consultada.")}</li>`,
+    `<li>Árbitros/oficiales: ${officials}</li>`,
+    `<li>Clima al inicio: ${weatherText}</li>`,
+    `<li>Altura aproximada: ${altitudeText}</li>`,
+    `<li>Alineaciones confirmadas: ${esc(context.lineups || "No disponibles en la fuente consultada.")}</li>`
+  ].join("");
+  sections.push(`<h4>Contexto del partido y cobertura</h4><ul>${contextRows}</ul><p>Las variables sin fuente verificable se excluyen del cálculo del porcentaje.</p>`);
 
   const formItems = (data.form || []).map(team => {
     const games = team.games.length
@@ -450,16 +501,25 @@ function queueVisibleCardAnalysis(button) {
 function renderResults() {
   if (cardAnalysisObserver) cardAnalysisObserver.disconnect();
   ANALYSIS_QUEUE.length = 0;
-  $("stat").innerHTML = `Resultados encontrados: <b>${ALL_ITEMS.length}</b>`;
+  const visibleItems = filterItemsByTime(ALL_ITEMS, $("timeFilter").value);
+  $("resultsToolbar").hidden = ALL_ITEMS.length === 0;
+  $("stat").innerHTML = `Resultados encontrados: <b>${visibleItems.length}</b> <span>(${ALL_ITEMS.length} en total)</span>`;
+  $("timeFilterSummary").textContent = visibleItems.length === ALL_ITEMS.length
+    ? "Todos los partidos encontrados" : `${visibleItems.length} de ${ALL_ITEMS.length} partidos`;
 
   const out = $("out");
-  if (!ALL_ITEMS.length) {
-    out.innerHTML = `<div class="empty">No se encontraron eventos próximos o en vivo en UFC, Fútbol, Tenis o NBA con esos filtros.</div>`;
+  if (!visibleItems.length) {
+    const query = $("q").value.trim();
+    out.innerHTML = ALL_ITEMS.length
+      ? `<div class="empty">Hay partidos para “${esc(query)}”, pero ninguno coincide con este filtro de tiempo.</div>`
+      : query
+        ? `<div class="empty">No encontré partidos próximos de “${esc(query)}” en los calendarios consultados. Prueba el nombre oficial o una variante.</div>`
+        : `<div class="empty">No hay partidos próximos en las fuentes consultadas.</div>`;
     return;
   }
 
   const grouped = {};
-  ALL_ITEMS.forEach(item => {
+  visibleItems.forEach(item => {
     const d = new Date(item.timestamp);
     const key = cap(d.toLocaleDateString("es-CL", { weekday: "long", day: "numeric", month: "long", timeZone: "America/Santiago" }));
     (grouped[key] = grouped[key] || []).push(item);
@@ -472,7 +532,7 @@ function renderResults() {
       const isLive = item.state === "in";
       const timeLabel = isLive
         ? `EN VIVO${item.statusDetail ? " · " + item.statusDetail : ""}`
-        : hour;
+        : item.timeUnknown ? "Horario por confirmar" : hour;
       const noteId = `ctx-${idx}-${Math.abs(item.timestamp % 100000)}`;
       const sourceNames = Array.isArray(item.sources) ? item.sources.join(" · ") : "No indicada";
       const forecast = item.quickForecast || {};
@@ -488,7 +548,7 @@ function renderResults() {
           ${item.venue ? `<div class="v">${esc(item.venue)}</div>` : ""}
           <div class="src-tag">Fuente(s): ${esc(sourceNames)}</div>
           <div class="pick-box">${renderQuickPrediction(forecast, item)}</div>
-          <button type="button" class="ctx-toggle" data-event="${esc(item.id)}" data-target="${noteId}" data-analysis-supported="${item.espn ? "true" : "false"}" aria-expanded="false">▸ Ver análisis verificable</button>
+      <button type="button" class="ctx-toggle" data-event="${esc(item.id)}" data-target="${noteId}" data-quick-info="${esc(forecast.detail || "")}" data-analysis-supported="${item.espn && item.sport === "Fútbol" ? "true" : "false"}" aria-expanded="false">▸ ${item.sport === "UFC" ? "Ver datos disponibles" : "Ver análisis verificable"}</button>
           <div id="${noteId}" class="ctx-note" aria-live="polite"></div>
         </article>
       `;
@@ -502,8 +562,13 @@ function renderResults() {
       if (!box) return;
       const open = box.classList.toggle("open");
       btn.setAttribute("aria-expanded", String(open));
-      btn.textContent = (open ? "▾ Ocultar análisis" : "▸ Ver análisis verificable");
+      btn.textContent = open ? "▾ Ocultar análisis" : `▸ ${btn.dataset.analysisSupported === "true" ? "Ver análisis verificable" : "Ver datos disponibles"}`;
       if (!open || btn.dataset.loaded === "true") return;
+      if (btn.dataset.analysisSupported !== "true") {
+        box.innerHTML = `<p><b>Datos reportados por ESPN:</b> ${esc(btn.dataset.quickInfo || "")}</p><p>No hay un historial detallado de combate disponible en esta consulta, así que no se añaden variables ni porcentajes inventados.</p>`;
+        btn.dataset.loaded = "true";
+        return;
+      }
       box.textContent = "Consultando historiales y contexto en la fuente...";
       try {
         const data = await getEventAnalysis(btn.dataset.event);
@@ -538,30 +603,29 @@ function renderResults() {
 
 $("go").onclick = () => searchAll(false);
 $("ref").onclick = () => searchAll(true);
+updateLearningStatus();
+setInterval(updateLearningStatus, 5 * 60 * 1000);
 $("clr").onclick = () => {
   $("q").value = "";
-  $("sp").value = "";
-  syncLeagueSelector();
-  searchAll(false);
+  $("timeFilter").value = "all";
+  ALL_ITEMS = [];
+  $("resultsToolbar").hidden = true;
+  $("stat").innerHTML = `Escribe un equipo o campeonato y presiona <b>Buscar</b>.`;
+  $("srcLine").textContent = "Se consultarán calendarios oficiales según tu búsqueda.";
+  $("out").innerHTML = `<div class="empty">Busca un equipo, liga o torneo chileno para ver sus próximos partidos.</div>`;
 };
+$("timeToggle").onclick = () => {
+  const select = $("timeFilter");
+  select.hidden = !select.hidden;
+  $("timeToggle").setAttribute("aria-expanded", String(!select.hidden));
+  if (!select.hidden) select.focus();
+};
+$("timeFilter").onchange = () => renderResults();
 $("q").addEventListener("keydown", e => {
-  if (e.key === "Enter") {
-    clearTimeout(searchTimer);
-    searchAll(false);
-  }
+  if (e.key === "Enter") searchAll(false);
 });
-$("q").addEventListener("input", () => {
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => searchAll(false), 250);
-});
-$("sp").onchange = () => {
-  syncLeagueSelector();
-  searchAll(false);
-};
-$("lg").onchange = () => searchAll(false);
-$("rg").onchange = () => searchAll(false);
-
-loadLeagues().then(() => searchAll(false));
-</script>
+$("stat").innerHTML = `Escribe un equipo o campeonato y presiona <b>Buscar</b>.`;
+$("srcLine").textContent = "Se consultarán calendarios oficiales según tu búsqueda.";
+$("out").innerHTML = `<div class="empty">Busca un equipo, liga o torneo chileno para ver sus próximos partidos.</div>`;</script>
 </body>
 </html>
